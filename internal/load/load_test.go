@@ -252,6 +252,12 @@ func TestValidate(t *testing.T) {
 		t.Fatalf("a good config was refused: %v", err)
 	}
 
+	timed := ok
+	timed.Requests, timed.Duration = 0, time.Minute
+	if err := timed.Validate(); err != nil {
+		t.Fatalf("a config with only a duration was refused: %v", err)
+	}
+
 	tests := []struct {
 		name string
 		edit func(*Config)
@@ -262,6 +268,9 @@ func TestValidate(t *testing.T) {
 		{"no host", func(c *Config) { c.URL = "http://" }, "no host"},
 		{"garbage", func(c *Config) { c.URL = "http://exa mple.com" }, "bad URL"},
 		{"no requests", func(c *Config) { c.Requests = 0 }, "requests"},
+		{"negative requests", func(c *Config) { c.Requests = -1 }, "requests"},
+		{"negative duration", func(c *Config) { c.Duration = -time.Second }, "duration"},
+		{"too long", func(c *Config) { c.Duration = MaxDuration + time.Second }, "duration"},
 		{"too many requests", func(c *Config) { c.Requests = MaxRequests + 1 }, "requests"},
 		{"no workers", func(c *Config) { c.Concurrency = 0 }, "workers"},
 		{"too many workers", func(c *Config) { c.Concurrency = MaxConcurrency + 1 }, "workers"},
@@ -279,5 +288,86 @@ func TestValidate(t *testing.T) {
 				t.Error("Run accepted a bad config")
 			}
 		})
+	}
+}
+
+func TestRunDuration(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte("ok"))
+	}))
+	defer srv.Close()
+
+	rep, err := Run(context.Background(), Config{URL: srv.URL, Duration: 200 * time.Millisecond, Concurrency: 4})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !rep.TimedOut || rep.Interrupted {
+		t.Errorf("TimedOut = %v, Interrupted = %v, want true and false", rep.TimedOut, rep.Interrupted)
+	}
+	if rep.Planned != 0 || rep.Requests() == 0 {
+		t.Errorf("Planned = %d, requests = %d", rep.Planned, rep.Requests())
+	}
+	if rep.Elapsed < 200*time.Millisecond {
+		t.Errorf("the test ended after %v, before the limit", rep.Elapsed)
+	}
+	if rep.Failed() != 0 {
+		t.Errorf("%d requests failed: %v", rep.Failed(), rep.Errors)
+	}
+}
+
+func TestRunRequestsBeforeDuration(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	defer srv.Close()
+
+	rep, err := Run(context.Background(), Config{URL: srv.URL, Requests: 20, Duration: time.Minute, Concurrency: 2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rep.TimedOut || rep.Interrupted || rep.Requests() != 20 {
+		t.Errorf("TimedOut = %v, Interrupted = %v, requests = %d", rep.TimedOut, rep.Interrupted, rep.Requests())
+	}
+}
+
+func TestRunDurationBeforeRequests(t *testing.T) {
+	release := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		select {
+		case <-release:
+		case <-r.Context().Done():
+		}
+	}))
+	defer srv.Close()
+	defer close(release)
+
+	rep, err := Run(context.Background(), Config{URL: srv.URL, Requests: 50, Duration: 100 * time.Millisecond, Concurrency: 2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !rep.TimedOut || rep.Interrupted {
+		t.Errorf("TimedOut = %v, Interrupted = %v, want true and false", rep.TimedOut, rep.Interrupted)
+	}
+	if rep.Planned != 50 || rep.Requests() >= 50 {
+		t.Errorf("Planned = %d, requests = %d", rep.Planned, rep.Requests())
+	}
+}
+
+func TestRunDurationInterrupted(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	defer srv.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cfg := Config{URL: srv.URL, Duration: time.Minute, Concurrency: 2}
+	cfg.Progress = func(p Progress) {
+		if p.Done > 0 {
+			cancel()
+		}
+	}
+	cfg.ProgressEvery = time.Millisecond
+	rep, err := Run(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !rep.Interrupted || rep.TimedOut {
+		t.Errorf("Interrupted = %v, TimedOut = %v, want true and false", rep.Interrupted, rep.TimedOut)
 	}
 }

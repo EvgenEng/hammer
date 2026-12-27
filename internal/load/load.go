@@ -24,14 +24,21 @@ import (
 const (
 	MaxRequests    = 10_000_000
 	MaxConcurrency = 10_000
+	MaxDuration    = 24 * time.Hour
 )
 
 // Config describes a load test.
 type Config struct {
 	// URL is the address to request with GET. It must be http or https.
 	URL string
-	// Requests is how many requests to send in total.
+	// Requests is how many requests to send in total. Zero means no limit,
+	// which needs a Duration to stop the test.
 	Requests int
+	// Duration is how long the test may last; zero means no time limit.
+	// When it ends the requests in flight are dropped, as after a cancelation,
+	// but the test counts as finished, not as interrupted. With both
+	// Requests and Duration the test stops at whichever comes first.
+	Duration time.Duration
 	// Concurrency is how many requests may be in flight at once. It is
 	// lowered to Requests when it is higher.
 	Concurrency int
@@ -63,8 +70,10 @@ func (c Config) Validate() error {
 		return fmt.Errorf("bad URL %q: it must start with http:// or https://", c.URL)
 	case u.Host == "":
 		return fmt.Errorf("bad URL %q: no host", c.URL)
-	case c.Requests < 1 || c.Requests > MaxRequests:
+	case c.Requests < 0 || c.Requests > MaxRequests || (c.Requests == 0 && c.Duration == 0):
 		return fmt.Errorf("the number of requests must be from 1 to %d", MaxRequests)
+	case c.Duration < 0 || c.Duration > MaxDuration:
+		return fmt.Errorf("the duration must be up to %v", MaxDuration)
 	case c.Concurrency < 1 || c.Concurrency > MaxConcurrency:
 		return fmt.Errorf("the number of workers must be from 1 to %d", MaxConcurrency)
 	case c.Timeout < 0:
@@ -75,12 +84,22 @@ func (c Config) Validate() error {
 
 // Run sends the requests and returns the report. Canceling ctx stops the
 // test early: requests in flight are dropped, not counted, and the report
-// covers what had finished, with Interrupted set.
+// covers what had finished, with Interrupted set. The time limit of the
+// config stops the test the same way but sets TimedOut instead.
 func Run(ctx context.Context, cfg Config) (Report, error) {
 	if err := cfg.Validate(); err != nil {
 		return Report{}, err
 	}
-	workers := min(cfg.Concurrency, cfg.Requests)
+	workers := cfg.Concurrency
+	if cfg.Requests > 0 {
+		workers = min(workers, cfg.Requests)
+	}
+	parent := ctx
+	if cfg.Duration > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, cfg.Duration)
+		defer cancel()
+	}
 	client := cfg.Client
 	if client == nil {
 		client = newClient(workers, cfg.Timeout)
@@ -94,7 +113,7 @@ func Run(ctx context.Context, cfg Config) (Report, error) {
 	start := time.Now()
 	for range workers {
 		wg.Go(func() {
-			for ctx.Err() == nil && handed.Add(1) <= int64(cfg.Requests) {
+			for ctx.Err() == nil && (cfg.Requests == 0 || handed.Add(1) <= int64(cfg.Requests)) {
 				r := send(ctx, client, cfg.URL)
 				if r.canceled {
 					return
@@ -110,7 +129,8 @@ func Run(ctx context.Context, cfg Config) (Report, error) {
 
 	rep := collect(results, cfg, start)
 	rep.Planned = cfg.Requests
-	rep.Interrupted = rep.Requests() < cfg.Requests
+	rep.TimedOut = cfg.Duration > 0 && ctx.Err() != nil && parent.Err() == nil
+	rep.Interrupted = parent.Err() != nil && (cfg.Requests == 0 || rep.Requests() < cfg.Requests)
 	return rep, nil
 }
 

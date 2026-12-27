@@ -7,7 +7,7 @@ import (
 
 // Report is what a test found out.
 type Report struct {
-	// Planned is the number of requests the test was asked to send.
+	// Planned is the number of requests the test was asked to send, or zero when only the time was limited.
 	Planned int
 	// Statuses counts the responses by HTTP status code.
 	Statuses map[int]int
@@ -20,8 +20,10 @@ type Report struct {
 	Bytes int64
 	// Elapsed is the time of the whole test.
 	Elapsed time.Duration
-	// Interrupted is set when the context ended before all the requests were sent.
+	// Interrupted is set when the context ended before the test was done.
 	Interrupted bool
+	// TimedOut is set when the time limit ended the test.
+	TimedOut bool
 }
 
 // Responses is the number of requests that got a response, whatever its status.
