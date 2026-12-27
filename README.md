@@ -4,8 +4,6 @@
 
 A small HTTP load tester written in Go. It sends requests to a URL from a pool of workers, optionally at a fixed rate, and reports throughput, status codes and latency. No dependencies beyond the standard library.
 
-> Work in progress: the project is being built in small steps, see the plan below.
-
 ## Install
 
 **A binary.** Download the archive for your system from [Releases](https://github.com/EvgenEng/hammer/releases/latest), unpack it and put `hammer` (`hammer.exe` on Windows) in a folder that is on your `PATH`.
@@ -130,12 +128,35 @@ Flags may come before or after the URL. With both `-n` and `-d` the test stops a
 
   (The real output is indented with one field per line.)
 - Requests that got no response (refused connection, timeout) are listed under *Errors*, grouped by message. An error status such as 503 is an answer and goes under *Status codes*.
-- Latency is measured from sending the request to reading the last byte of the body, for the requests that got a response. A percentile is the latency that this share of the responses did not exceed: p99 of 9.9 ms means 99% of them were that fast or faster. The histogram has ten bars whose widths grow by a constant factor, because latencies spread over orders of magnitude and equal widths would put nearly all of them into one bar. Each row is the upper bound of the bar.
+- Latency is measured from sending the request to reading the last byte of the body, for the requests that got a response. A percentile is the latency that this share of the responses did not exceed: p99 of 9.9 ms means 99% of them were that fast or faster. The histogram has ten bars whose widths grow by a constant factor, because latencies spread over orders of magnitude and equal widths would put nearly all of them into one bar. Each row is the upper bound of the bar. The scale starts at the shortest latency but no lower than a thousandth of the longest, so one response that a coarse clock reads as zero does not stretch it over empty bars.
 - At the end of a time limit the requests in flight are dropped, not counted.
 - Redirects are not followed: a 301 is reported as a 301.
 - **Ctrl+C** stops the test and prints what has been measured so far. Requests that were cut off are not counted as errors.
 - On a terminal a progress line is drawn while the test runs. Redirect the output to a file and it is left out.
 - Exit status: `0` when at least one request got a response, `1` when none did, `2` for a wrong command line.
+
+## Example: testing a real service
+
+The numbers below are from [ewm-go](https://github.com/EvgenEng/ewm-go), a Go service with PostgreSQL, run with `docker compose` on the same laptop as hammer (Windows, Intel Core i7-12650H with 10 cores and 16 threads, 16 GB of memory, Docker Desktop with WSL2 and 7.6 GiB for Docker). The database held 11 categories and no events. Every run was 10 seconds with 20 workers, after a 5-second warm-up run, and every response was `200`.
+
+| Request | Flags | Requests/s | p50 | p99 | max |
+|---|---|---|---|---|---|
+| `GET /categories?size=20` | `-d 10s -c 20` | 3935 | 4.4 ms | 9.8 ms | 849.8 ms |
+| `GET /categories?size=20` | `-d 10s -c 20 -rate 500` | 499.7 | 978 µs | 2.4 ms | 22.0 ms |
+| `GET /events` | `-d 10s -c 20` | 2169 | 8.6 ms | 17.3 ms | 71.8 ms |
+
+```sh
+hammer -d 10s -c 20 "http://localhost:8080/categories?size=20"
+hammer -d 10s -c 20 -rate 500 "http://localhost:8080/categories?size=20"
+hammer -d 10s -c 20 http://localhost:8080/events
+```
+
+What the numbers say:
+
+- **Latency depends on the load.** At full speed the mean latency is 5.1 ms, and that is mostly waiting in line: 20 requests in flight at 3935 requests/s is 20 / 3935 = 5.1 ms each. At 500 requests/s the service is not busy, and the same request takes 1 ms. A latency figure without the load it was measured under says little, which is why `-rate` exists.
+- **The slowest requests are the first ones.** In the full-speed run exactly 20 responses, as many as there are workers, took between 217 and 850 ms. They are most likely the first request on each new connection, which goes through the port forwarding of Docker Desktop; after that the connections are reused.
+- **`/events` costs more than `/categories`.** It searches the database with filters, and every request is also recorded as a visit for the statistics service. That is the difference between 2169 and 3935 requests per second.
+- A laptop that runs the load generator, the service and the database at once measures itself as much as the service. Take the figures as a comparison between endpoints and between versions, not as the capacity of the service. The clock of Windows is coarse, so the shortest latencies (min `0 µs`) are not exact there.
 
 ## How it works
 
@@ -149,7 +170,7 @@ Tests run against `httptest` servers with the race detector: the exact number of
 - [x] latency percentiles and a histogram, a time limit instead of a request count
 - [x] a rate limit, custom method, headers and body
 - [x] JSON report
-- [ ] results for a real service
+- [x] results for a real service
 
 ## License
 
