@@ -1,0 +1,13 @@
+# Binaries
+/hammer
+*.exe
+/dist/
+
+# Test artifacts
+*.test
+*.out
+coverage.*
+
+# Editors
+.idea/
+.vscode/
