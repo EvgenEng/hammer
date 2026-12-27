@@ -89,6 +89,10 @@ func (r Report) Percentile(p float64) time.Duration {
 	return r.Latencies[min(max(rank, 1), n)-1]
 }
 
+// histogramRange is how many times the longest latency may exceed the start of
+// the histogram scale.
+const histogramRange = 1000
+
 // Bucket is one bar of a histogram: the responses that took longer than the
 // previous bucket's Upper and at most Upper.
 type Bucket struct {
@@ -97,15 +101,20 @@ type Bucket struct {
 }
 
 // Histogram splits the latencies into n buckets whose widths grow by a
-// constant factor from the shortest latency to the longest. Latencies of a
-// real service spread over orders of magnitude, and equal widths would put
-// nearly all of them into the first bucket. It returns nil when there was no
-// response, and a single bucket when all the latencies are alike.
+// constant factor up to the longest latency. Latencies of a real service
+// spread over orders of magnitude, and equal widths would put nearly all of
+// them into the first bucket. The scale starts at the shortest latency, but
+// at no less than a thousandth of the longest: a clock that reads zero for a
+// fast response would otherwise stretch the scale over empty buckets, and the
+// few responses below that point simply count in the first bucket. It returns
+// nil when there was no response, and a single bucket when all the latencies
+// are alike.
 func (r Report) Histogram(n int) []Bucket {
 	if len(r.Latencies) == 0 || n < 1 {
 		return nil
 	}
-	lo, hi := max(r.Min(), time.Microsecond), r.Max()
+	hi := r.Max()
+	lo := max(r.Min(), hi/histogramRange, time.Microsecond)
 	if hi <= lo {
 		return []Bucket{{Upper: hi, Count: len(r.Latencies)}}
 	}

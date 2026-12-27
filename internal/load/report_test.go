@@ -111,3 +111,32 @@ func TestHistogramEdges(t *testing.T) {
 		t.Errorf("zero latencies lost: counted %d of 3", total)
 	}
 }
+
+func TestHistogramLimitsTheScale(t *testing.T) {
+	// A coarse clock reports zero for fast responses. The scale must not
+	// stretch from a microsecond to the slowest response: most of the
+	// buckets would be empty.
+	lat := []time.Duration{0, 0, 3 * time.Millisecond, 4 * time.Millisecond, 5 * time.Millisecond, 6 * time.Millisecond, 850 * time.Millisecond}
+	r := Report{Latencies: lat}
+
+	h := r.Histogram(10)
+	total, fast := 0, 0
+	for i, b := range h {
+		total += b.Count
+		if i < 3 {
+			fast += b.Count
+		}
+	}
+	if total != len(lat) {
+		t.Errorf("%d responses counted, want %d", total, len(lat))
+	}
+	if h[0].Count != 2 || h[0].Upper > 2*time.Millisecond {
+		t.Errorf("the zeros must be in a first bucket that ends near 1 ms: %+v", h[0])
+	}
+	if fast != 6 { // without the limit these six would be squeezed into one or two buckets
+		t.Errorf("the six fast responses are in the first three buckets: %d of them, %+v", fast, h)
+	}
+	if h[len(h)-1].Upper != 850*time.Millisecond {
+		t.Errorf("the last bucket ends at %v", h[len(h)-1].Upper)
+	}
+}
