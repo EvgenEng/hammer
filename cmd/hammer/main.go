@@ -7,8 +7,10 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"time"
 
 	"github.com/EvgenEng/hammer/internal/buildinfo"
@@ -83,15 +85,62 @@ func banner(cfg load.Config) string {
 	if cfg.Requests > 0 {
 		workers = min(workers, cfg.Requests)
 	}
+	target := cfg.URL
+	if cfg.Method != "" && cfg.Method != http.MethodGet {
+		target = cfg.Method + " " + cfg.URL
+	}
+	var text string
 	switch {
 	case cfg.Duration == 0:
-		return fmt.Sprintf("Hammering %s with %d requests from %d workers", cfg.URL, cfg.Requests, workers)
+		text = fmt.Sprintf("Hammering %s with %d requests from %d workers", target, cfg.Requests, workers)
 	case cfg.Requests == 0:
-		return fmt.Sprintf("Hammering %s for %s from %d workers", cfg.URL, cfg.Duration, workers)
+		text = fmt.Sprintf("Hammering %s for %s from %d workers", target, cfg.Duration, workers)
 	default:
-		return fmt.Sprintf("Hammering %s with up to %d requests for at most %s from %d workers",
-			cfg.URL, cfg.Requests, cfg.Duration, workers)
+		text = fmt.Sprintf("Hammering %s with up to %d requests for at most %s from %d workers",
+			target, cfg.Requests, cfg.Duration, workers)
 	}
+	if cfg.Rate > 0 {
+		text += fmt.Sprintf(", at most %g requests/s", cfg.Rate)
+	}
+	return text
+}
+
+// headerFlag collects the values of a flag that may be given many times.
+type headerFlag struct{ header http.Header }
+
+func (h *headerFlag) String() string { return "" }
+
+// Set reads "Name: value".
+func (h *headerFlag) Set(s string) error {
+	name, value, ok := strings.Cut(s, ":")
+	name = strings.TrimSpace(name)
+	if !ok || name == "" {
+		return fmt.Errorf("%q is not a header: write it as \"Name: value\"", s)
+	}
+	if h.header == nil {
+		h.header = http.Header{}
+	}
+	h.header.Add(name, strings.TrimSpace(value))
+	return nil
+}
+
+// readBody returns the text of the -body flag, or the contents of the file
+// when it starts with @.
+func readBody(arg string) ([]byte, error) {
+	name, isFile := strings.CutPrefix(arg, "@")
+	if !isFile {
+		return []byte(arg), nil
+	}
+	f, err := os.Open(name)
+	if err != nil {
+		return nil, fmt.Errorf("body file %s: %w", name, errors.Unwrap(err))
+	}
+	defer f.Close()
+	b, err := io.ReadAll(io.LimitReader(f, load.MaxBody+1))
+	if err != nil {
+		return nil, fmt.Errorf("body file %s: %w", name, err)
+	}
+	return b, nil
 }
 
 // flagError is an error in the flags that the flag package has already
@@ -105,12 +154,17 @@ func parseArgs(args []string, stderr io.Writer) (cfg load.Config, showVersion bo
 	fs.IntVar(&cfg.Requests, "n", 200, "number of requests to send (default 200 unless -d is given)")
 	fs.IntVar(&cfg.Concurrency, "c", 10, "number of workers, that is requests in flight at once")
 	fs.DurationVar(&cfg.Duration, "d", 0, "how long to send requests, for example 30s or 2m; with -d alone the number\nof requests is not limited")
+	fs.StringVar(&cfg.Method, "m", http.MethodGet, "HTTP method")
+	var headers headerFlag
+	fs.Var(&headers, "H", "header to send, as \"Name: value\"; may be repeated")
+	body := fs.String("body", "", "body to send; @file reads it from a file")
+	fs.Float64Var(&cfg.Rate, "rate", 0, "limit on requests per second over all the workers, 0 for none")
 	fs.DurationVar(&cfg.Timeout, "timeout", 10*time.Second, "time limit for one request, 0 for none")
 	fs.BoolVar(&showVersion, "version", false, "print the version and exit")
 	fs.Usage = func() {
 		fmt.Fprint(stderr, `Usage: hammer [flags] URL
 
-Sends GET requests to URL from a pool of workers and reports the throughput,
+Sends requests to URL from a pool of workers and reports the throughput,
 the status codes and the latency. It stops after -n requests or after -d,
 whichever comes first. Ctrl+C stops the test and prints what has
 been measured so far. Redirects are reported, not followed.
@@ -125,6 +179,7 @@ Exit status: 0 when at least one request got a response, 1 when none did,
 Example:
   hammer -n 5000 -c 50 http://localhost:8080/health
   hammer -d 30s -c 20 http://localhost:8080/health
+  hammer -n 1000 -rate 100 -m POST -H "Content-Type: application/json" -body '{"name":"x"}' http://localhost:8080/items
 `)
 	}
 
@@ -147,6 +202,13 @@ Example:
 	}
 	if showVersion {
 		return cfg, true, nil
+	}
+	cfg.Method = strings.ToUpper(cfg.Method)
+	cfg.Header = headers.header
+	if *body != "" {
+		if cfg.Body, err = readBody(*body); err != nil {
+			return cfg, false, err
+		}
 	}
 	nSet := false
 	fs.Visit(func(f *flag.Flag) { nSet = nSet || f.Name == "n" })
