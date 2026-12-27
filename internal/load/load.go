@@ -152,6 +152,7 @@ func Run(ctx context.Context, cfg Config) (Report, error) {
 	if cfg.Requests > 0 {
 		workers = min(workers, cfg.Requests)
 	}
+	start := time.Now() // before the time limit starts, so that Elapsed is never shorter than it
 	parent := ctx
 	if cfg.Duration > 0 {
 		var cancel context.CancelFunc
@@ -173,7 +174,6 @@ func Run(ctx context.Context, cfg Config) (Report, error) {
 		handed atomic.Int64
 		wg     sync.WaitGroup
 	)
-	start := time.Now()
 	for range workers {
 		wg.Go(func() {
 			for ctx.Err() == nil && (cfg.Requests == 0 || handed.Add(1) <= int64(cfg.Requests)) {

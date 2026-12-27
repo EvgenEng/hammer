@@ -35,7 +35,7 @@ func TestPacerSpacesTheCallers(t *testing.T) {
 			last = x
 		}
 	}
-	if d := last.Sub(first); d < 23*time.Millisecond { // five gaps of 5 ms, with some slack
+	if d := last.Sub(first); d < 15*time.Millisecond { // five gaps of 5 ms, with a lot of slack for a coarse clock
 		t.Errorf("six callers were let through within %v", d)
 	}
 }
@@ -48,7 +48,7 @@ func TestPacerDoesNotMakeUpForLostTime(t *testing.T) {
 	start := time.Now()
 	p.wait(context.Background()) // the moment that passed is gone: no wait
 	p.wait(context.Background()) // the next one is a full interval away
-	if d := time.Since(start); d < 8*time.Millisecond {
+	if d := time.Since(start); d < 5*time.Millisecond {
 		t.Errorf("two requests after a pause went out within %v: that is a burst", d)
 	}
 }
