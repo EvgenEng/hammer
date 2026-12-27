@@ -79,7 +79,7 @@ func TestNoResponses(t *testing.T) {
 	srv.Close()
 
 	code, out, _ := hammer(context.Background(), "-n", "5", url)
-	if code != exitFail || !strings.Contains(out, "Failed       5") || !strings.Contains(out, "connection refused") {
+	if code != exitFail || !strings.Contains(out, "Failed       5") || !strings.Contains(out, "refused") {
 		t.Errorf("exit code %d, output:\n%s", code, out)
 	}
 }

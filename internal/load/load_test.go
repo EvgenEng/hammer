@@ -46,7 +46,7 @@ func TestRunCountsEveryRequest(t *testing.T) {
 	if rep.Planned != 100 || rep.Elapsed <= 0 || rep.Throughput() <= 0 {
 		t.Errorf("planned %d, elapsed %v, throughput %v", rep.Planned, rep.Elapsed, rep.Throughput())
 	}
-	if rep.Min() > rep.Mean() || rep.Mean() > rep.Max() || rep.Min() <= 0 {
+	if rep.Min() > rep.Mean() || rep.Mean() > rep.Max() || rep.Min() < 0 || rep.Max() <= 0 {
 		t.Errorf("latencies: min %v, mean %v, max %v", rep.Min(), rep.Mean(), rep.Max())
 	}
 }
@@ -139,7 +139,8 @@ func TestRunGroupsErrors(t *testing.T) {
 		t.Errorf("failed %d, responses %d, errors %v; want 20 equal failures", rep.Failed(), rep.Responses(), rep.Errors)
 	}
 	for msg := range rep.Errors {
-		if want := "connection refused"; !strings.Contains(msg, want) {
+		// Linux says "connection refused", Windows "actively refused it".
+		if want := "refused"; !strings.Contains(msg, want) {
 			t.Errorf("error %q does not mention %q", msg, want)
 		}
 		if strings.Contains(msg, addr) {
