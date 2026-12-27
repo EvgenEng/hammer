@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -356,6 +357,46 @@ func TestRunPost(t *testing.T) {
 		if !strings.Contains(out, want) {
 			t.Errorf("output does not contain %q:\n%s", want, out)
 		}
+	}
+}
+
+func TestRunJSON(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusTeapot)
+	}))
+	defer srv.Close()
+
+	code, out, errOut := hammer(context.Background(), "-json", "-n", "12", "-c", "3", srv.URL)
+	if code != exitOK {
+		t.Fatalf("exit code %d, stderr %q", code, errOut)
+	}
+	// The whole standard output must be one JSON document, so that a script can read it.
+	var rep struct {
+		Requests int            `json:"requests"`
+		Statuses map[string]int `json:"statuses"`
+	}
+	if err := json.Unmarshal([]byte(out), &rep); err != nil {
+		t.Fatalf("stdout is not JSON: %v\n%s", err, out)
+	}
+	if rep.Requests != 12 || rep.Statuses["418"] != 12 {
+		t.Errorf("report: %+v", rep)
+	}
+	if want := "Hammering " + srv.URL + " with 12 requests from 3 workers\n"; errOut != want {
+		t.Errorf("stderr = %q, want %q", errOut, want)
+	}
+}
+
+func TestRunJSONWithoutResponses(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	url := srv.URL
+	srv.Close() // nothing listens there now
+
+	code, out, _ := hammer(context.Background(), "-json", "-n", "2", "-c", "1", url)
+	if code != exitFail {
+		t.Errorf("exit code %d, want %d", code, exitFail)
+	}
+	if !json.Valid([]byte(out)) {
+		t.Errorf("stdout is not JSON even though nothing answered:\n%s", out)
 	}
 }
 
