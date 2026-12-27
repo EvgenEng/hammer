@@ -34,7 +34,7 @@ func main() {
 }
 
 func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
-	cfg, showVersion, err := parseArgs(args, stderr)
+	cfg, opts, err := parseArgs(args, stderr)
 	var flagErr flagError
 	switch {
 	case errors.Is(err, flag.ErrHelp):
@@ -44,7 +44,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	case err != nil:
 		fmt.Fprintf(stderr, "hammer: %v\n", err)
 		return exitUsage
-	case showVersion:
+	case opts.version:
 		fmt.Fprintln(stdout, buildinfo.Get())
 		return exitOK
 	}
@@ -53,7 +53,12 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		return exitUsage
 	}
 
-	fmt.Fprintf(stdout, "%s\n\n", banner(cfg))
+	// With -json the standard output holds the report and nothing else.
+	if opts.json {
+		fmt.Fprintf(stderr, "%s\n", banner(cfg))
+	} else {
+		fmt.Fprintf(stdout, "%s\n\n", banner(cfg))
+	}
 
 	var bar *progressBar
 	if isTerminal(stderr) {
@@ -69,7 +74,11 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		return exitFail
 	}
 
-	if err := report.Write(stdout, rep); err != nil {
+	write := report.Write
+	if opts.json {
+		write = report.WriteJSON
+	}
+	if err := write(stdout, rep); err != nil {
 		fmt.Fprintf(stderr, "hammer: %v\n", err)
 		return exitFail
 	}
@@ -147,8 +156,14 @@ func readBody(arg string) ([]byte, error) {
 // printed together with the usage text.
 type flagError struct{ error }
 
+// options are the flags that are not part of the test itself.
+type options struct {
+	json    bool
+	version bool
+}
+
 // parseArgs reads the command line. Flags may come before or after the URL.
-func parseArgs(args []string, stderr io.Writer) (cfg load.Config, showVersion bool, err error) {
+func parseArgs(args []string, stderr io.Writer) (cfg load.Config, opts options, err error) {
 	fs := flag.NewFlagSet("hammer", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	fs.IntVar(&cfg.Requests, "n", 200, "number of requests to send (default 200 unless -d is given)")
@@ -160,14 +175,16 @@ func parseArgs(args []string, stderr io.Writer) (cfg load.Config, showVersion bo
 	body := fs.String("body", "", "body to send; @file reads it from a file")
 	fs.Float64Var(&cfg.Rate, "rate", 0, "limit on requests per second over all the workers, 0 for none")
 	fs.DurationVar(&cfg.Timeout, "timeout", 10*time.Second, "time limit for one request, 0 for none")
-	fs.BoolVar(&showVersion, "version", false, "print the version and exit")
+	fs.BoolVar(&opts.json, "json", false, "print the report as JSON; the line about the test then goes to stderr")
+	fs.BoolVar(&opts.version, "version", false, "print the version and exit")
 	fs.Usage = func() {
 		fmt.Fprint(stderr, `Usage: hammer [flags] URL
 
 Sends requests to URL from a pool of workers and reports the throughput,
 the status codes and the latency. It stops after -n requests or after -d,
 whichever comes first. Ctrl+C stops the test and prints what has
-been measured so far. Redirects are reported, not followed.
+been measured so far. Redirects are reported, not followed. With -json the
+report is JSON on the standard output, for a script to read.
 
 Flags:
 `)
@@ -189,9 +206,9 @@ Example:
 	for {
 		if err := fs.Parse(rest); err != nil {
 			if errors.Is(err, flag.ErrHelp) {
-				return cfg, false, err
+				return cfg, opts, err
 			}
-			return cfg, false, flagError{err}
+			return cfg, opts, flagError{err}
 		}
 		rest = fs.Args()
 		if len(rest) == 0 {
@@ -200,14 +217,14 @@ Example:
 		urls = append(urls, rest[0])
 		rest = rest[1:]
 	}
-	if showVersion {
-		return cfg, true, nil
+	if opts.version {
+		return cfg, opts, nil
 	}
 	cfg.Method = strings.ToUpper(cfg.Method)
 	cfg.Header = headers.header
 	if *body != "" {
 		if cfg.Body, err = readBody(*body); err != nil {
-			return cfg, false, err
+			return cfg, opts, err
 		}
 	}
 	nSet := false
@@ -218,11 +235,11 @@ Example:
 
 	switch len(urls) {
 	case 0:
-		return cfg, false, errors.New("give the URL to test: hammer [flags] URL (hammer -h shows the flags)")
+		return cfg, opts, errors.New("give the URL to test: hammer [flags] URL (hammer -h shows the flags)")
 	case 1:
 		cfg.URL = urls[0]
-		return cfg, false, nil
+		return cfg, opts, nil
 	default:
-		return cfg, false, fmt.Errorf("give one URL, not %d", len(urls))
+		return cfg, opts, fmt.Errorf("give one URL, not %d", len(urls))
 	}
 }
