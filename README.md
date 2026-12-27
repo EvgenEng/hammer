@@ -2,7 +2,7 @@
 
 [![ci](https://github.com/EvgenEng/hammer/actions/workflows/ci.yml/badge.svg)](https://github.com/EvgenEng/hammer/actions/workflows/ci.yml)
 
-A small HTTP load tester written in Go. It sends GET requests to a URL from a pool of workers and reports throughput, status codes and latency. No dependencies beyond the standard library.
+A small HTTP load tester written in Go. It sends requests to a URL from a pool of workers, optionally at a fixed rate, and reports throughput, status codes and latency. No dependencies beyond the standard library.
 
 > Work in progress: the project is being built in small steps, see the plan below.
 
@@ -58,16 +58,52 @@ Latency distribution:
 
 (That run was against a toy server on the same machine that answers after a random pause averaging 2 ms.)
 
+Sending JSON at a fixed rate:
+
+```sh
+hammer -n 400 -rate 200 -m POST -H "Authorization: Bearer demo" -H "Content-Type: application/json" -body '{"name":"x"}' http://127.0.0.1:8098/items
+```
+
+```
+Hammering POST http://127.0.0.1:8098/items with 400 requests from 10 workers, at most 200 requests/s
+
+Summary:
+  Requests     400
+  Duration     2.00 s
+  Throughput   199.7 requests/s
+  Received     0 B
+
+Status codes:
+  201   400   100.0%
+
+Latency (requests that got a response):
+  min    183 µs
+  mean   3.0 ms
+  p50    2.4 ms
+  p90    5.8 ms
+  p95    7.2 ms
+  p99    9.8 ms
+  max    19.4 ms
+```
+
+(The histogram is left out here.)
+
 | Flag | Default | Meaning |
 |---|---|---|
 | `-n` | 200 | number of requests; with `-d` and no `-n` the number is not limited |
 | `-d` | | how long to send requests, for example `30s` or `2m` |
+| `-rate` | | limit on requests per second over all the workers, `0` for none |
+| `-m` | GET | HTTP method |
+| `-H` | | header to send, as `"Name: value"`; may be repeated |
+| `-body` | | body to send; `@file` reads it from a file |
 | `-c` | 10 | number of workers, that is requests in flight at once |
 | `-timeout` | 10s | time limit for one request, `0` for none |
 | `-version` | | print the version |
 
 Flags may come before or after the URL. With both `-n` and `-d` the test stops at whichever comes first, and the report says when the time limit cut the number of requests short.
 
+- `-rate 200` spaces the requests 5 ms apart over all the workers together. If the server is slower than that the test just runs as fast as the workers can; it never sends a burst to catch up. With `-c` lower than rate times latency the workers are the limit, so raise `-c` if the real rate falls short.
+- A body is sent as it is, with its `Content-Length`; no `Content-Type` is added, so for JSON write `-H "Content-Type: application/json"`. A `Host` header changes the Host of the request, which is handy for testing a server by its address.
 - Requests that got no response (refused connection, timeout) are listed under *Errors*, grouped by message. An error status such as 503 is an answer and goes under *Status codes*.
 - Latency is measured from sending the request to reading the last byte of the body, for the requests that got a response. A percentile is the latency that this share of the responses did not exceed: p99 of 9.9 ms means 99% of them were that fast or faster. The histogram has ten bars whose widths grow by a constant factor, because latencies spread over orders of magnitude and equal widths would put nearly all of them into one bar. Each row is the upper bound of the bar.
 - At the end of a time limit the requests in flight are dropped, not counted.
@@ -78,7 +114,7 @@ Flags may come before or after the URL. With both `-n` and `-d` the test stops a
 
 ## How it works
 
-`internal/load` starts one goroutine per worker. They take request numbers from a shared atomic counter, so exactly `-n` requests are sent however the workers are scheduled, and send their results over a channel to a single collector goroutine. The collector owns all the statistics, so they need no locks. The workers share one HTTP client with a connection kept for each of them, so the test measures the server and not TCP handshakes. Canceling the context stops the workers, drops the requests in flight and returns a report of what had finished.
+`internal/load` starts one goroutine per worker. They take request numbers from a shared atomic counter, so exactly `-n` requests are sent however the workers are scheduled, and send their results over a channel to a single collector goroutine. The collector owns all the statistics, so they need no locks. The workers share one HTTP client with a connection kept for each of them, so the test measures the server and not TCP handshakes. A small pacer hands out the start times for `-rate`. Canceling the context stops the workers, drops the requests in flight and returns a report of what had finished.
 
 Tests run against `httptest` servers with the race detector: the exact number of requests, the cap on concurrency, connection reuse, timeouts, grouping of errors and canceling in the middle of a test.
 
@@ -86,7 +122,7 @@ Tests run against `httptest` servers with the race detector: the exact number of
 
 - [x] a fixed number of requests from a pool of workers, status codes, summary
 - [x] latency percentiles and a histogram, a time limit instead of a request count
-- [ ] a rate limit, custom method, headers and body
+- [x] a rate limit, custom method, headers and body
 - [ ] JSON report, results for a real service
 
 ## License
