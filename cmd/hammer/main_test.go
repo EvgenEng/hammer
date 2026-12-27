@@ -2,23 +2,204 @@ package main
 
 import (
 	"bytes"
+	"context"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
+
+	"github.com/EvgenEng/hammer/internal/load"
 )
 
-func TestVersion(t *testing.T) {
+// hammer runs the command with the given arguments.
+func hammer(ctx context.Context, args ...string) (code int, stdout, stderr string) {
 	var out, errOut bytes.Buffer
-	if code := run([]string{"-version"}, &out, &errOut); code != 0 {
-		t.Fatalf("exit code %d, stderr %q", code, errOut.String())
+	code = run(ctx, args, &out, &errOut)
+	return code, out.String(), errOut.String()
+}
+
+func TestRunTest(t *testing.T) {
+	var hits atomic.Int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		hits.Add(1)
+		_, _ = w.Write([]byte("ok"))
+	}))
+	defer srv.Close()
+
+	code, out, errOut := hammer(context.Background(), "-n", "30", "-c", "4", srv.URL)
+	if code != exitOK || errOut != "" {
+		t.Fatalf("exit code %d, stderr %q", code, errOut)
 	}
-	if !strings.HasPrefix(out.String(), "hammer ") {
-		t.Errorf("version output = %q, want it to start with the program name", out.String())
+	if hits.Load() != 30 {
+		t.Errorf("the server saw %d requests, want 30", hits.Load())
+	}
+	for _, want := range []string{
+		"Hammering " + srv.URL + " with 30 requests from 4 workers\n\n",
+		"  Requests     30\n",
+		"  200   30   100.0%\n",
+		"Latency",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("output does not contain %q:\n%s", want, out)
+		}
+	}
+	if strings.Contains(out, "\r") {
+		t.Error("a progress line was written to a pipe")
 	}
 }
 
-func TestUnknownFlag(t *testing.T) {
-	var out, errOut bytes.Buffer
-	if code := run([]string{"-nope"}, &out, &errOut); code != 2 || out.Len() != 0 {
-		t.Errorf("exit code %d, stdout %q; want 2 and nothing on stdout", code, out.String())
+func TestFlagsAfterURL(t *testing.T) {
+	var hits atomic.Int64
+	srv := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { hits.Add(1) }))
+	defer srv.Close()
+
+	code, out, _ := hammer(context.Background(), srv.URL, "-n", "7", "-c", "2")
+	if code != exitOK || hits.Load() != 7 || !strings.Contains(out, "7 requests from 2 workers") {
+		t.Errorf("exit code %d, hits %d, output:\n%s", code, hits.Load(), out)
+	}
+}
+
+func TestFewerRequestsThanWorkers(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	defer srv.Close()
+
+	_, out, _ := hammer(context.Background(), "-n", "3", "-c", "50", srv.URL)
+	if !strings.Contains(out, "3 requests from 3 workers") {
+		t.Errorf("the header must show the real number of workers:\n%s", out)
+	}
+}
+
+func TestNoResponses(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	url := srv.URL
+	srv.Close()
+
+	code, out, _ := hammer(context.Background(), "-n", "5", url)
+	if code != exitFail || !strings.Contains(out, "Failed       5") || !strings.Contains(out, "connection refused") {
+		t.Errorf("exit code %d, output:\n%s", code, out)
+	}
+}
+
+func TestErrorStatusIsStillAnAnswer(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		http.Error(w, "no", http.StatusServiceUnavailable)
+	}))
+	defer srv.Close()
+
+	code, out, _ := hammer(context.Background(), "-n", "5", srv.URL)
+	if code != exitOK || !strings.Contains(out, "  503   5   100.0%") {
+		t.Errorf("exit code %d, output:\n%s", code, out)
+	}
+}
+
+func TestInterrupted(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var hits atomic.Int64
+	srv := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		if hits.Add(1) == 5 {
+			cancel()
+		}
+		time.Sleep(time.Millisecond)
+	}))
+	defer srv.Close()
+
+	code, out, _ := hammer(ctx, "-n", "1000000", "-c", "2", srv.URL)
+	if code != exitOK || !strings.Contains(out, "Interrupted: ") || !strings.Contains(out, "of 1000000 requests had finished.") {
+		t.Errorf("exit code %d, output:\n%s", code, out)
+	}
+}
+
+func TestUsageErrors(t *testing.T) {
+	tests := []struct {
+		name string
+		args []string
+		want string
+	}{
+		{"no URL", nil, "give the URL"},
+		{"two URLs", []string{"http://a.example", "http://b.example"}, "give one URL, not 2"},
+		{"no scheme", []string{"localhost:8080"}, "http://"},
+		{"zero requests", []string{"-n", "0", "http://localhost:1"}, "requests must be from 1"},
+		{"zero workers", []string{"-c", "0", "http://localhost:1"}, "workers must be from 1"},
+		{"negative timeout", []string{"-timeout", "-1s", "http://localhost:1"}, "timeout"},
+		{"not a number", []string{"-n", "many", "http://localhost:1"}, "invalid value"},
+		{"unknown flag", []string{"-nope", "http://localhost:1"}, "not defined"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			code, out, errOut := hammer(context.Background(), tt.args...)
+			if code != exitUsage || out != "" || !strings.Contains(errOut, tt.want) {
+				t.Errorf("exit code %d, stdout %q, stderr %q; want %d, nothing, and %q", code, out, errOut, exitUsage, tt.want)
+			}
+		})
+	}
+}
+
+func TestHelp(t *testing.T) {
+	code, out, errOut := hammer(context.Background(), "-h")
+	if code != exitOK || out != "" {
+		t.Errorf("exit code %d, stdout %q", code, out)
+	}
+	for _, want := range []string{"Usage: hammer [flags] URL", "-c int", "-n int", "-timeout duration", "Exit status", "Ctrl+C"} {
+		if !strings.Contains(errOut, want) {
+			t.Errorf("help does not mention %q:\n%s", want, errOut)
+		}
+	}
+}
+
+func TestVersion(t *testing.T) {
+	code, out, errOut := hammer(context.Background(), "-version")
+	if code != exitOK || errOut != "" || !strings.HasPrefix(out, "hammer ") {
+		t.Errorf("exit code %d, stdout %q, stderr %q", code, out, errOut)
+	}
+	// The version does not need a URL.
+	if code, _, _ := hammer(context.Background(), "-version", "-n", "5"); code != exitOK {
+		t.Errorf("exit code %d with other flags", code)
+	}
+}
+
+func TestProgressBar(t *testing.T) {
+	var buf bytes.Buffer
+	p := newProgressBar(&buf, 1000)
+
+	p.clear() // nothing drawn yet, nothing to erase
+	if buf.Len() != 0 {
+		t.Fatalf("clear wrote %q before any progress", buf.String())
+	}
+
+	p.update(load.Progress{Done: 250, Elapsed: 2 * time.Second})
+	first := buf.String()
+	if want := "\r  2.0 s   250 of 1000 requests   125 requests/s"; first != want {
+		t.Errorf("first update = %q, want %q", first, want)
+	}
+
+	buf.Reset()
+	p.update(load.Progress{Done: 5, Elapsed: 10 * time.Second})
+	if got := buf.String(); len(got) != len(first) || !strings.HasPrefix(got, "\r  10.0 s   5 of 1000 requests") {
+		t.Errorf("a shorter line must be padded to cover the longer one: %q", got)
+	}
+
+	buf.Reset()
+	p.clear()
+	if got := buf.String(); got != "\r"+strings.Repeat(" ", len(first)-1)+"\r" {
+		t.Errorf("clear = %q", got)
+	}
+}
+
+func TestIsTerminal(t *testing.T) {
+	if isTerminal(&bytes.Buffer{}) {
+		t.Error("a buffer is not a terminal")
+	}
+	f, err := os.Create(filepath.Join(t.TempDir(), "out.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if isTerminal(f) {
+		t.Error("a file is not a terminal")
 	}
 }
