@@ -98,12 +98,37 @@ Latency (requests that got a response):
 | `-body` | | body to send; `@file` reads it from a file |
 | `-c` | 10 | number of workers, that is requests in flight at once |
 | `-timeout` | 10s | time limit for one request, `0` for none |
+| `-json` | | print the report as JSON instead of text |
 | `-version` | | print the version |
 
 Flags may come before or after the URL. With both `-n` and `-d` the test stops at whichever comes first, and the report says when the time limit cut the number of requests short.
 
 - `-rate 200` spaces the requests 5 ms apart over all the workers together. If the server is slower than that the test just runs as fast as the workers can; it never sends a burst to catch up. With `-c` lower than rate times latency the workers are the limit, so raise `-c` if the real rate falls short.
 - A body is sent as it is, with its `Content-Length`; no `Content-Type` is added, so for JSON write `-H "Content-Type: application/json"`. A `Host` header changes the Host of the request, which is handy for testing a server by its address.
+- `-json` prints the report as one JSON object on the standard output; the line about the test goes to stderr, so the output can be piped to a script or saved to compare two runs. Times are in milliseconds, the status codes are the keys of `statuses`, and `latency_ms` is `null` when nothing answered:
+
+  ```sh
+  hammer -json -n 300 http://127.0.0.1:8098/health > before.json
+  ```
+
+  ```json
+  {
+    "requests": 300,
+    "planned": 300,
+    "failed": 0,
+    "interrupted": false,
+    "timed_out": false,
+    "duration_seconds": 0.083,
+    "requests_per_second": 3595.9,
+    "bytes_received": 600,
+    "statuses": { "200": 300 },
+    "errors": {},
+    "latency_ms": { "min": 0.059, "mean": 2.646, "p50": 1.531, "p90": 5.311, "p95": 6.914, "p99": 10.459, "max": 15.914 },
+    "histogram": [ { "up_to_ms": 0.103, "count": 3 }, "..." ]
+  }
+  ```
+
+  (The real output is indented with one field per line.)
 - Requests that got no response (refused connection, timeout) are listed under *Errors*, grouped by message. An error status such as 503 is an answer and goes under *Status codes*.
 - Latency is measured from sending the request to reading the last byte of the body, for the requests that got a response. A percentile is the latency that this share of the responses did not exceed: p99 of 9.9 ms means 99% of them were that fast or faster. The histogram has ten bars whose widths grow by a constant factor, because latencies spread over orders of magnitude and equal widths would put nearly all of them into one bar. Each row is the upper bound of the bar.
 - At the end of a time limit the requests in flight are dropped, not counted.
@@ -123,7 +148,8 @@ Tests run against `httptest` servers with the race detector: the exact number of
 - [x] a fixed number of requests from a pool of workers, status codes, summary
 - [x] latency percentiles and a histogram, a time limit instead of a request count
 - [x] a rate limit, custom method, headers and body
-- [ ] JSON report, results for a real service
+- [x] JSON report
+- [ ] results for a real service
 
 ## License
 
