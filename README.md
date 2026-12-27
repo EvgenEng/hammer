@@ -19,41 +19,58 @@ go install github.com/EvgenEng/hammer/cmd/hammer@latest
 ## Usage
 
 ```sh
-hammer -n 5000 -c 50 http://127.0.0.1:8098/health
+hammer -d 3s -c 20 http://127.0.0.1:8098/health
 ```
 
 ```
-Hammering http://127.0.0.1:8098/health with 5000 requests from 50 workers
+Hammering http://127.0.0.1:8098/health for 3s from 20 workers
 
 Summary:
-  Requests     5000
-  Duration     264.6 ms
-  Throughput   18895.4 requests/s
-  Received     74.5 kB
+  Requests     22893
+  Duration     3.00 s
+  Throughput   7630.5 requests/s
+  Received     45.8 kB
 
 Status codes:
-  200   4954    99.1%
-  503     46     0.9%
+  200   22893   100.0%
 
 Latency (requests that got a response):
-  min    72 µs
+  min    36 µs
   mean   2.6 ms
-  max    7.2 ms
+  p50    1.7 ms
+  p90    5.3 ms
+  p95    6.7 ms
+  p99    9.9 ms
+  max    19.9 ms
+
+Latency distribution:
+  <= 69 µs     █                                  29     0.1%
+  <= 129 µs    █                                 192     0.8%
+  <= 243 µs    █                                 597     2.6%
+  <= 456 µs    █                                 601     2.6%
+  <= 856 µs    █                                 199     0.9%
+  <= 1.6 ms    ██████████████████████████████   9226    40.3%
+  <= 3.0 ms    ███████████████████              5876    25.7%
+  <= 5.7 ms    ██████████████                   4436    19.4%
+  <= 10.6 ms   █████                            1568     6.8%
+  <= 19.9 ms   █                                 169     0.7%
 ```
 
-(That run was against a toy server on the same machine that answers after a random pause of up to 4 ms and fails one request in a hundred.)
+(That run was against a toy server on the same machine that answers after a random pause averaging 2 ms.)
 
 | Flag | Default | Meaning |
 |---|---|---|
-| `-n` | 200 | number of requests |
+| `-n` | 200 | number of requests; with `-d` and no `-n` the number is not limited |
+| `-d` | | how long to send requests, for example `30s` or `2m` |
 | `-c` | 10 | number of workers, that is requests in flight at once |
 | `-timeout` | 10s | time limit for one request, `0` for none |
 | `-version` | | print the version |
 
-Flags may come before or after the URL.
+Flags may come before or after the URL. With both `-n` and `-d` the test stops at whichever comes first, and the report says when the time limit cut the number of requests short.
 
 - Requests that got no response (refused connection, timeout) are listed under *Errors*, grouped by message. An error status such as 503 is an answer and goes under *Status codes*.
-- Latency is measured from sending the request to reading the last byte of the body, for the requests that got a response.
+- Latency is measured from sending the request to reading the last byte of the body, for the requests that got a response. A percentile is the latency that this share of the responses did not exceed: p99 of 9.9 ms means 99% of them were that fast or faster. The histogram has ten bars whose widths grow by a constant factor, because latencies spread over orders of magnitude and equal widths would put nearly all of them into one bar. Each row is the upper bound of the bar.
+- At the end of a time limit the requests in flight are dropped, not counted.
 - Redirects are not followed: a 301 is reported as a 301.
 - **Ctrl+C** stops the test and prints what has been measured so far. Requests that were cut off are not counted as errors.
 - On a terminal a progress line is drawn while the test runs. Redirect the output to a file and it is left out.
@@ -68,7 +85,7 @@ Tests run against `httptest` servers with the race detector: the exact number of
 ## Plan
 
 - [x] a fixed number of requests from a pool of workers, status codes, summary
-- [ ] latency percentiles and a histogram, a time limit instead of a request count
+- [x] latency percentiles and a histogram, a time limit instead of a request count
 - [ ] a rate limit, custom method, headers and body
 - [ ] JSON report, results for a real service
 

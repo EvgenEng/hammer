@@ -52,7 +52,23 @@ func TestWrite(t *testing.T) {
 				"Latency (requests that got a response):\n" +
 				"  min    1.0 ms\n" +
 				"  mean   5.0 ms\n" +
-				"  max    12.0 ms\n",
+				"  p50    4.0 ms\n" +
+				"  p90    12.0 ms\n" +
+				"  p95    12.0 ms\n" +
+				"  p99    12.0 ms\n" +
+				"  max    12.0 ms\n" +
+				"\n" +
+				"Latency distribution:\n" +
+				"  <= 1.3 ms    ███████████████                  1    12.5%\n" +
+				"  <= 1.6 ms                                     0     0.0%\n" +
+				"  <= 2.1 ms    ███████████████                  1    12.5%\n" +
+				"  <= 2.7 ms                                     0     0.0%\n" +
+				"  <= 3.5 ms    ███████████████                  1    12.5%\n" +
+				"  <= 4.4 ms    ███████████████                  1    12.5%\n" +
+				"  <= 5.7 ms    ███████████████                  1    12.5%\n" +
+				"  <= 7.3 ms    ██████████████████████████████   2    25.0%\n" +
+				"  <= 9.4 ms                                     0     0.0%\n" +
+				"  <= 12.0 ms   ███████████████                  1    12.5%\n",
 		},
 		{
 			name: "only good responses",
@@ -75,7 +91,23 @@ func TestWrite(t *testing.T) {
 				"Latency (requests that got a response):\n" +
 				"  min    500 µs\n" +
 				"  mean   700 µs\n" +
-				"  max    900 µs\n",
+				"  p50    700 µs\n" +
+				"  p90    900 µs\n" +
+				"  p95    900 µs\n" +
+				"  p99    900 µs\n" +
+				"  max    900 µs\n" +
+				"\n" +
+				"Latency distribution:\n" +
+				"  <= 530 µs    ██████████████████████████████   1    33.3%\n" +
+				"  <= 562 µs                                     0     0.0%\n" +
+				"  <= 596 µs                                     0     0.0%\n" +
+				"  <= 632 µs                                     0     0.0%\n" +
+				"  <= 670 µs                                     0     0.0%\n" +
+				"  <= 711 µs    ██████████████████████████████   1    33.3%\n" +
+				"  <= 754 µs                                     0     0.0%\n" +
+				"  <= 800 µs                                     0     0.0%\n" +
+				"  <= 848 µs                                     0     0.0%\n" +
+				"  <= 900 µs    ██████████████████████████████   1    33.3%\n",
 		},
 		{
 			name: "only errors",
@@ -117,7 +149,84 @@ func TestWrite(t *testing.T) {
 				"Latency (requests that got a response):\n" +
 				"  min    10.0 ms\n" +
 				"  mean   15.0 ms\n" +
-				"  max    20.0 ms\n",
+				"  p50    10.0 ms\n" +
+				"  p90    20.0 ms\n" +
+				"  p95    20.0 ms\n" +
+				"  p99    20.0 ms\n" +
+				"  max    20.0 ms\n" +
+				"\n" +
+				"Latency distribution:\n" +
+				"  <= 10.7 ms   ██████████████████████████████   1    50.0%\n" +
+				"  <= 11.5 ms                                    0     0.0%\n" +
+				"  <= 12.3 ms                                    0     0.0%\n" +
+				"  <= 13.2 ms                                    0     0.0%\n" +
+				"  <= 14.1 ms                                    0     0.0%\n" +
+				"  <= 15.2 ms                                    0     0.0%\n" +
+				"  <= 16.2 ms                                    0     0.0%\n" +
+				"  <= 17.4 ms                                    0     0.0%\n" +
+				"  <= 18.7 ms                                    0     0.0%\n" +
+				"  <= 20.0 ms   ██████████████████████████████   1    50.0%\n",
+		},
+		{
+			name: "time limit reached",
+			rep: load.Report{
+				Planned:   1000,
+				TimedOut:  true,
+				Statuses:  map[int]int{200: 2},
+				Latencies: ms(5, 5),
+				Elapsed:   4 * time.Second,
+			},
+			want: "Time limit reached: 2 of 1000 requests had finished.\n" +
+				"\n" +
+				"Summary:\n" +
+				"  Requests     2\n" +
+				"  Duration     4.00 s\n" +
+				"  Throughput   0.5 requests/s\n" +
+				"  Received     0 B\n" +
+				"\n" +
+				"Status codes:\n" +
+				"  200   2   100.0%\n" +
+				"\n" +
+				"Latency (requests that got a response):\n" +
+				"  min    5.0 ms\n" +
+				"  mean   5.0 ms\n" +
+				"  p50    5.0 ms\n" +
+				"  p90    5.0 ms\n" +
+				"  p95    5.0 ms\n" +
+				"  p99    5.0 ms\n" +
+				"  max    5.0 ms\n" +
+				"\n" +
+				"Latency distribution:\n" +
+				"  <= 5.0 ms   ██████████████████████████████   2   100.0%\n",
+		},
+		{
+			name: "time limit without a number of requests",
+			rep: load.Report{
+				TimedOut:  true,
+				Statuses:  map[int]int{200: 1},
+				Latencies: ms(5),
+				Elapsed:   time.Second,
+			},
+			want: "Summary:\n" +
+				"  Requests     1\n" +
+				"  Duration     1.00 s\n" +
+				"  Throughput   1.0 requests/s\n" +
+				"  Received     0 B\n" +
+				"\n" +
+				"Status codes:\n" +
+				"  200   1   100.0%\n" +
+				"\n" +
+				"Latency (requests that got a response):\n" +
+				"  min    5.0 ms\n" +
+				"  mean   5.0 ms\n" +
+				"  p50    5.0 ms\n" +
+				"  p90    5.0 ms\n" +
+				"  p95    5.0 ms\n" +
+				"  p99    5.0 ms\n" +
+				"  max    5.0 ms\n" +
+				"\n" +
+				"Latency distribution:\n" +
+				"  <= 5.0 ms   ██████████████████████████████   1   100.0%\n",
 		},
 		{
 			name: "nothing finished",

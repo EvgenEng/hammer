@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -164,7 +165,7 @@ func TestVersion(t *testing.T) {
 
 func TestProgressBar(t *testing.T) {
 	var buf bytes.Buffer
-	p := newProgressBar(&buf, 1000)
+	p := newProgressBar(&buf, 1000, 0)
 
 	p.clear() // nothing drawn yet, nothing to erase
 	if buf.Len() != 0 {
@@ -187,6 +188,112 @@ func TestProgressBar(t *testing.T) {
 	p.clear()
 	if got := buf.String(); got != "\r"+strings.Repeat(" ", len(first)-1)+"\r" {
 		t.Errorf("clear = %q", got)
+	}
+}
+
+func TestProgressBarWithTimeLimit(t *testing.T) {
+	var buf bytes.Buffer
+
+	newProgressBar(&buf, 0, 30*time.Second).update(load.Progress{Done: 100, Elapsed: 2 * time.Second})
+	if want := "\r  2.0 s of 30s   100 requests   50 requests/s"; buf.String() != want {
+		t.Errorf("time limit only: %q, want %q", buf.String(), want)
+	}
+
+	buf.Reset()
+	newProgressBar(&buf, 1000, 30*time.Second).update(load.Progress{Done: 100, Elapsed: 2 * time.Second})
+	if want := "\r  2.0 s of 30s   100 of 1000 requests   50 requests/s"; buf.String() != want {
+		t.Errorf("both limits: %q, want %q", buf.String(), want)
+	}
+}
+
+func TestBanner(t *testing.T) {
+	base := load.Config{URL: "http://x", Concurrency: 10}
+	tests := []struct {
+		name     string
+		requests int
+		duration time.Duration
+		want     string
+	}{
+		{"requests", 200, 0, "Hammering http://x with 200 requests from 10 workers"},
+		{"few requests", 3, 0, "Hammering http://x with 3 requests from 3 workers"},
+		{"duration", 0, 30 * time.Second, "Hammering http://x for 30s from 10 workers"},
+		{"both", 500, time.Minute, "Hammering http://x with up to 500 requests for at most 1m0s from 10 workers"},
+	}
+	for _, tt := range tests {
+		cfg := base
+		cfg.Requests, cfg.Duration = tt.requests, tt.duration
+		if got := banner(cfg); got != tt.want {
+			t.Errorf("%s: got %q, want %q", tt.name, got, tt.want)
+		}
+	}
+}
+
+func TestParseDuration(t *testing.T) {
+	tests := []struct {
+		name         string
+		args         []string
+		wantRequests int
+		wantDuration time.Duration
+	}{
+		{"neither", []string{"http://x"}, 200, 0},
+		{"only -n", []string{"-n", "50", "http://x"}, 50, 0},
+		{"only -d", []string{"-d", "30s", "http://x"}, 0, 30 * time.Second},
+		{"both", []string{"-d", "1m", "-n", "500", "http://x"}, 500, time.Minute},
+		{"both, flags after the URL", []string{"http://x", "-n", "500", "-d", "1m"}, 500, time.Minute},
+		{"-n set to the default", []string{"-n", "200", "-d", "5s", "http://x"}, 200, 5 * time.Second},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg, _, err := parseArgs(tt.args, io.Discard)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if cfg.Requests != tt.wantRequests || cfg.Duration != tt.wantDuration {
+				t.Errorf("requests %d, duration %v; want %d, %v", cfg.Requests, cfg.Duration, tt.wantRequests, tt.wantDuration)
+			}
+		})
+	}
+}
+
+func TestRunDuration(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	defer srv.Close()
+
+	code, out, errOut := hammer(context.Background(), "-d", "150ms", "-c", "3", srv.URL)
+	if code != exitOK || errOut != "" {
+		t.Fatalf("exit code %d, stderr %q", code, errOut)
+	}
+	for _, want := range []string{
+		"Hammering " + srv.URL + " for 150ms from 3 workers\n\n",
+		"  p99    ",
+		"Latency distribution:\n",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("output does not contain %q:\n%s", want, out)
+		}
+	}
+	if strings.Contains(out, "Time limit reached") || strings.Contains(out, "Interrupted") {
+		t.Errorf("a plain time limit is not a warning:\n%s", out)
+	}
+}
+
+func TestRunDurationCutsRequests(t *testing.T) {
+	release := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		select {
+		case <-release:
+		case <-r.Context().Done():
+		}
+	}))
+	defer srv.Close()
+	defer close(release)
+
+	code, out, _ := hammer(context.Background(), "-n", "1000", "-d", "100ms", "-c", "2", srv.URL)
+	if code != exitFail {
+		t.Errorf("exit code %d, want %d when nothing got a response", code, exitFail)
+	}
+	if !strings.Contains(out, "Time limit reached: 0 of 1000 requests had finished.") {
+		t.Errorf("no note about the time limit:\n%s", out)
 	}
 }
 
