@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -218,10 +219,18 @@ func TestBanner(t *testing.T) {
 		{"few requests", 3, 0, "Hammering http://x with 3 requests from 3 workers"},
 		{"duration", 0, 30 * time.Second, "Hammering http://x for 30s from 10 workers"},
 		{"both", 500, time.Minute, "Hammering http://x with up to 500 requests for at most 1m0s from 10 workers"},
+		{"method", 200, 0, "Hammering POST http://x with 200 requests from 10 workers"},
+		{"rate", 200, 0, "Hammering http://x with 200 requests from 10 workers, at most 2.5 requests/s"},
 	}
 	for _, tt := range tests {
 		cfg := base
 		cfg.Requests, cfg.Duration = tt.requests, tt.duration
+		switch tt.name {
+		case "method":
+			cfg.Method = "POST"
+		case "rate":
+			cfg.Rate = 2.5
+		}
 		if got := banner(cfg); got != tt.want {
 			t.Errorf("%s: got %q, want %q", tt.name, got, tt.want)
 		}
@@ -252,6 +261,101 @@ func TestParseDuration(t *testing.T) {
 				t.Errorf("requests %d, duration %v; want %d, %v", cfg.Requests, cfg.Duration, tt.wantRequests, tt.wantDuration)
 			}
 		})
+	}
+}
+
+func TestParseRequestFlags(t *testing.T) {
+	dir := t.TempDir()
+	file := filepath.Join(dir, "body.json")
+	if err := os.WriteFile(file, []byte(`{"from":"file"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg, _, err := parseArgs([]string{
+		"-m", "put", "-H", "Authorization: Bearer abc", "-H", "X-Tag:a", "-H", "x-tag: b",
+		"-rate", "12.5", "-body", "@" + file, "http://x",
+	}, io.Discard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Method != http.MethodPut {
+		t.Errorf("method %q: it must be upper-cased", cfg.Method)
+	}
+	if cfg.Rate != 12.5 || string(cfg.Body) != `{"from":"file"}` {
+		t.Errorf("rate %v, body %q", cfg.Rate, cfg.Body)
+	}
+	if got := cfg.Header.Get("Authorization"); got != "Bearer abc" {
+		t.Errorf("Authorization = %q", got)
+	}
+	if got := cfg.Header.Values("X-Tag"); len(got) != 2 || got[0] != "a" || got[1] != "b" {
+		t.Errorf("X-Tag = %q: the flag may be repeated and its names are case-insensitive", got)
+	}
+
+	cfg, _, err = parseArgs([]string{"-body", "@@x", "http://x"}, io.Discard)
+	if err == nil {
+		t.Errorf("a missing body file was accepted: %q", cfg.Body)
+	}
+
+	cfg, _, err = parseArgs([]string{"-body", "plain text", "http://x"}, io.Discard)
+	if err != nil || string(cfg.Body) != "plain text" {
+		t.Errorf("body %q, error %v", cfg.Body, err)
+	}
+}
+
+func TestBadRequestFlags(t *testing.T) {
+	missing := filepath.Join(t.TempDir(), "nope.json")
+	tests := []struct {
+		name string
+		args []string
+		want string
+	}{
+		{"header without a colon", []string{"-H", "oops", "http://x"}, "Name: value"},
+		{"empty header name", []string{"-H", ": v", "http://x"}, "Name: value"},
+		{"missing body file", []string{"-body", "@" + missing, "http://x"}, "body file"},
+		{"bad method", []string{"-m", "GE T", "http://x"}, "bad method"},
+		{"negative rate", []string{"-rate", "-1", "http://x"}, "rate"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			code, _, errOut := hammer(context.Background(), tt.args...)
+			if code != exitUsage || !strings.Contains(errOut, tt.want) {
+				t.Errorf("exit code %d, stderr %q, want %d and %q", code, errOut, exitUsage, tt.want)
+			}
+		})
+	}
+}
+
+func TestRunPost(t *testing.T) {
+	var mu sync.Mutex
+	var bodies []string
+	var auth []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		bodies = append(bodies, r.Method+" "+string(b))
+		auth = append(auth, r.Header.Get("Authorization"))
+		mu.Unlock()
+		w.WriteHeader(http.StatusCreated)
+	}))
+	defer srv.Close()
+
+	code, out, errOut := hammer(context.Background(), "-n", "6", "-c", "2", "-m", "post",
+		"-H", "Authorization: Bearer t", "-body", `{"a":1}`, srv.URL)
+	if code != exitOK || errOut != "" {
+		t.Fatalf("exit code %d, stderr %q", code, errOut)
+	}
+	if len(bodies) != 6 {
+		t.Fatalf("the server saw %d requests", len(bodies))
+	}
+	for i := range bodies {
+		if bodies[i] != `POST {"a":1}` || auth[i] != "Bearer t" {
+			t.Errorf("request %d: %q, %q", i, bodies[i], auth[i])
+		}
+	}
+	for _, want := range []string{"Hammering POST " + srv.URL, "  201   6   100.0%\n"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("output does not contain %q:\n%s", want, out)
+		}
 	}
 }
 

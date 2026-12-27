@@ -7,6 +7,7 @@
 package load
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -15,6 +16,7 @@ import (
 	"net/http"
 	"net/url"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -25,12 +27,24 @@ const (
 	MaxRequests    = 10_000_000
 	MaxConcurrency = 10_000
 	MaxDuration    = 24 * time.Hour
+	MaxRate        = 1_000_000 // requests per second
+	MaxBody        = 10 << 20  // bytes
 )
 
 // Config describes a load test.
 type Config struct {
-	// URL is the address to request with GET. It must be http or https.
+	// URL is the address to request. It must be http or https.
 	URL string
+	// Method is the HTTP method; empty means GET.
+	Method string
+	// Header is added to every request. A "Host" entry sets the Host of the
+	// request, which the HTTP client would otherwise ignore.
+	Header http.Header
+	// Body is sent with every request; nil means no body.
+	Body []byte
+	// Rate limits the requests sent per second over all the workers;
+	// zero means no limit.
+	Rate float64
 	// Requests is how many requests to send in total. Zero means no limit,
 	// which needs a Duration to stop the test.
 	Requests int
@@ -78,8 +92,52 @@ func (c Config) Validate() error {
 		return fmt.Errorf("the number of workers must be from 1 to %d", MaxConcurrency)
 	case c.Timeout < 0:
 		return errors.New("the timeout cannot be negative")
+	case !(c.Rate >= 0 && c.Rate <= MaxRate): // also catches NaN
+		return fmt.Errorf("the rate must be up to %d requests per second", MaxRate)
+	case len(c.Body) > MaxBody:
+		return fmt.Errorf("the body is too large: %d bytes, the limit is %d", len(c.Body), MaxBody)
+	}
+	if !validMethod(c.method()) {
+		return fmt.Errorf("bad method %q", c.Method)
+	}
+	for name, values := range c.Header {
+		if !validHeaderName(name) {
+			return fmt.Errorf("bad header name %q", name)
+		}
+		for _, v := range values {
+			if !validHeaderValue(v) {
+				return fmt.Errorf("bad value of the header %s", name)
+			}
+		}
 	}
 	return nil
+}
+
+func (c Config) method() string {
+	if c.Method == "" {
+		return http.MethodGet
+	}
+	return c.Method
+}
+
+// isTokenChar reports whether r may be part of a method or a header name (RFC 9110, "token").
+func isTokenChar(r rune) bool {
+	switch {
+	case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9':
+		return true
+	}
+	return strings.ContainsRune("!#$%&'*+-.^_`|~", r)
+}
+
+func validMethod(m string) bool {
+	return m != "" && !strings.ContainsFunc(m, func(r rune) bool { return !isTokenChar(r) })
+}
+
+func validHeaderName(n string) bool { return validMethod(n) }
+
+// validHeaderValue refuses control characters, which would split the header.
+func validHeaderValue(v string) bool {
+	return !strings.ContainsFunc(v, func(r rune) bool { return (r < ' ' && r != '\t') || r == 0x7f })
 }
 
 // Run sends the requests and returns the report. Canceling ctx stops the
@@ -105,6 +163,11 @@ func Run(ctx context.Context, cfg Config) (Report, error) {
 		client = newClient(workers, cfg.Timeout)
 	}
 
+	var pace *pacer
+	if cfg.Rate > 0 {
+		pace = newPacer(cfg.Rate)
+	}
+
 	results := make(chan result, workers)
 	var (
 		handed atomic.Int64
@@ -114,7 +177,10 @@ func Run(ctx context.Context, cfg Config) (Report, error) {
 	for range workers {
 		wg.Go(func() {
 			for ctx.Err() == nil && (cfg.Requests == 0 || handed.Add(1) <= int64(cfg.Requests)) {
-				r := send(ctx, client, cfg.URL)
+				if pace != nil && !pace.wait(ctx) {
+					return
+				}
+				r := send(ctx, client, &cfg)
 				if r.canceled {
 					return
 				}
@@ -143,10 +209,21 @@ type result struct {
 	canceled bool
 }
 
-func send(ctx context.Context, client *http.Client, target string) result {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
+func send(ctx context.Context, client *http.Client, cfg *Config) result {
+	var body io.Reader
+	if len(cfg.Body) > 0 {
+		body = bytes.NewReader(cfg.Body) // a reader is used up, so every request needs its own
+	}
+	req, err := http.NewRequestWithContext(ctx, cfg.method(), cfg.URL, body)
 	if err != nil {
 		return result{err: describe(err)}
+	}
+	if len(cfg.Header) > 0 {
+		req.Header = cfg.Header.Clone()
+		if host := req.Header.Get("Host"); host != "" {
+			req.Host = host
+			req.Header.Del("Host")
+		}
 	}
 
 	start := time.Now()
