@@ -2,6 +2,8 @@ package load
 
 import (
 	"context"
+	"io"
+	"math"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -275,6 +277,13 @@ func TestValidate(t *testing.T) {
 		{"no workers", func(c *Config) { c.Concurrency = 0 }, "workers"},
 		{"too many workers", func(c *Config) { c.Concurrency = MaxConcurrency + 1 }, "workers"},
 		{"negative timeout", func(c *Config) { c.Timeout = -1 }, "timeout"},
+		{"negative rate", func(c *Config) { c.Rate = -1 }, "rate"},
+		{"rate is not a number", func(c *Config) { c.Rate = math.NaN() }, "rate"},
+		{"rate too high", func(c *Config) { c.Rate = MaxRate + 1 }, "rate"},
+		{"bad method", func(c *Config) { c.Method = "GE T" }, "method"},
+		{"big body", func(c *Config) { c.Body = make([]byte, MaxBody+1) }, "body"},
+		{"bad header name", func(c *Config) { c.Header = http.Header{"Bad Name": {"x"}} }, "header name"},
+		{"header with a line break", func(c *Config) { c.Header = http.Header{"X-A": {"a\r\nX-B: b"}} }, "header X-A"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -369,5 +378,114 @@ func TestRunDurationInterrupted(t *testing.T) {
 	}
 	if !rep.Interrupted || rep.TimedOut {
 		t.Errorf("Interrupted = %v, TimedOut = %v, want true and false", rep.Interrupted, rep.TimedOut)
+	}
+}
+
+func TestRunSendsMethodHeadersAndBody(t *testing.T) {
+	type seen struct {
+		method, auth, host, ctype string
+		body                      string
+		length                    int64
+	}
+	var mu sync.Mutex
+	var got []seen
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		got = append(got, seen{r.Method, r.Header.Get("Authorization"), r.Host, r.Header.Get("Content-Type"), string(b), r.ContentLength})
+		mu.Unlock()
+		w.WriteHeader(http.StatusCreated)
+	}))
+	defer srv.Close()
+
+	h := http.Header{}
+	h.Add("Authorization", "Bearer abc")
+	h.Add("Content-Type", "application/json")
+	h.Add("Host", "api.example.test")
+	cfg := Config{URL: srv.URL, Method: "POST", Header: h, Body: []byte(`{"a":1}`), Requests: 12, Concurrency: 4}
+	rep, err := Run(context.Background(), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rep.Statuses[201] != 12 {
+		t.Fatalf("statuses: %v, errors: %v", rep.Statuses, rep.Errors)
+	}
+	want := seen{"POST", "Bearer abc", "api.example.test", "application/json", `{"a":1}`, 7}
+	if len(got) != 12 {
+		t.Fatalf("the server saw %d requests", len(got))
+	}
+	for i, g := range got {
+		if g != want { // every request, not only the first, carries the whole body
+			t.Errorf("request %d: %+v, want %+v", i, g, want)
+		}
+	}
+	if len(h) != 3 {
+		t.Error("Run changed the header of the config")
+	}
+}
+
+func TestRunDefaultsToGet(t *testing.T) {
+	var method atomic.Value
+	srv := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) { method.Store(r.Method) }))
+	defer srv.Close()
+
+	if _, err := Run(context.Background(), Config{URL: srv.URL, Requests: 1, Concurrency: 1}); err != nil {
+		t.Fatal(err)
+	}
+	if method.Load() != "GET" {
+		t.Errorf("method %v", method.Load())
+	}
+}
+
+func TestRunRate(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	defer srv.Close()
+
+	// 20 requests at 100 a second: the 20th may start 190 ms after the first,
+	// however many workers are ready.
+	rep, err := Run(context.Background(), Config{URL: srv.URL, Requests: 20, Concurrency: 8, Rate: 100})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rep.Requests() != 20 {
+		t.Fatalf("%d requests", rep.Requests())
+	}
+	if rep.Elapsed < 180*time.Millisecond {
+		t.Errorf("20 requests took %v, the rate was not kept", rep.Elapsed)
+	}
+}
+
+func TestRunRateWithDuration(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	defer srv.Close()
+
+	rep, err := Run(context.Background(), Config{URL: srv.URL, Duration: 300 * time.Millisecond, Concurrency: 4, Rate: 50})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// About 15 requests; the exact number depends on the clock, so only the
+	// ceiling is sharp: an unlimited test would send thousands.
+	if n := rep.Requests(); n < 5 || n > 25 {
+		t.Errorf("%d requests in 300 ms at 50 a second", n)
+	}
+}
+
+func TestRunRateStopsWaitingWhenCanceled(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	defer srv.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	// One request a second would take 100 seconds.
+	rep, err := Run(ctx, Config{URL: srv.URL, Requests: 100, Concurrency: 5, Rate: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if time.Since(start) > 5*time.Second {
+		t.Error("the workers did not stop waiting for their turn")
+	}
+	if !rep.Interrupted {
+		t.Error("not marked as interrupted")
 	}
 }
